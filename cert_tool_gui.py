@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # ============================================================
 # CONFIG
@@ -241,6 +241,26 @@ class Bar:
         return text
 
 
+def registry_com_ports() -> list:
+    """COM names from HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM (Windows only)."""
+    if sys.platform != "win32":
+        return []
+    import winreg
+    names = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as k:
+            i = 0
+            while True:
+                try:
+                    names.append(str(winreg.EnumValue(k, i)[1]))
+                    i += 1
+                except OSError:
+                    break
+    except OSError:
+        pass
+    return names
+
+
 def save(path: Path, text: str, log) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="ascii", newline="\n")
@@ -347,7 +367,8 @@ class App(tk.Tk):
         d.grid(row=0, column=1, sticky="nsew", **pad)
         ttk.Label(d, text="COM port").grid(row=0, column=0, sticky="w", **pad)
         self.port_var = tk.StringVar()
-        self.port_cb = ttk.Combobox(d, textvariable=self.port_var, state="readonly", width=22)
+        # Editable: RDP-redirected ports may be missing from the scan - type e.g. COM41
+        self.port_cb = ttk.Combobox(d, textvariable=self.port_var, width=22)
         self.port_cb.grid(row=0, column=1, sticky="w", **pad)
         self._btn(d, "Refresh", BLUE, self.refresh_ports).grid(row=0, column=2, **pad)
 
@@ -488,12 +509,15 @@ class App(tk.Tk):
         return api
 
     def refresh_ports(self):
-        ports = list(serial.tools.list_ports.comports())
-        vals = [f"{p.device} - {p.description}" for p in ports]
+        found = {p.device: p.description for p in serial.tools.list_ports.comports()}
+        # RDP-redirected COM ports are not in SetupAPI scan, only in SERIALCOMM registry
+        for name in registry_com_ports():
+            found.setdefault(name, "registry / RDP redirected")
+        vals = [f"{dev} - {desc}" for dev, desc in sorted(found.items())]
         self.port_cb["values"] = vals
         if vals and self.port_var.get() not in vals:
             self.port_var.set(vals[0])
-        self.log(f"COM ports: {len(vals)} found")
+        self.log(f"COM ports: {', '.join(found) or 'none'}")
 
     def port(self) -> str:
         p = self.port_var.get().split(" - ")[0].strip()
