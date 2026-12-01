@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 # ============================================================
 # CONFIG
@@ -250,8 +250,13 @@ class Win32Serial:
             self.close()
             raise OSError(f"SetCommState failed: WinError {ctypes.get_last_error()}")
 
-        to = TIMEOUTS(0xFFFFFFFF, 0xFFFFFFFF, 100, 0, 2000)  # read: return fast, max 100 ms
-        k.SetCommTimeouts(h, ctypes.byref(to))
+        # Plain timeouts (the MAXDWORD/MAXDWORD "return immediately" combo is not
+        # supported by every driver, e.g. the RDP port redirector):
+        # interval 50 ms between bytes, max 200 ms per read call
+        to = TIMEOUTS(50, 0, 200, 0, 2000)
+        if not k.SetCommTimeouts(h, ctypes.byref(to)):
+            self.close()
+            raise OSError(f"SetCommTimeouts failed: WinError {ctypes.get_last_error()}")
         self.reset_input_buffer()
 
     def write(self, data: bytes) -> int:
@@ -299,8 +304,8 @@ class Bar:
     def cmd(self, command: str, until: str = None, timeout: float = CMD_TIMEOUT,
             show: str = None) -> str:
         self.ser.reset_input_buffer()
-        self.ser.write(command.encode("ascii") + EOL)
-        self.log(f">>> {show or command}")
+        n = self.ser.write(command.encode("ascii") + EOL)
+        self.log(f">>> {show or command}   ({n} bytes written)")
         return self._read(until, timeout)
 
     def send_lines(self, lines: list, until: str, timeout: float = 15.0) -> str:
@@ -325,6 +330,8 @@ class Bar:
                     break
             elif buf and not until and time.monotonic() - last > QUIET_GAP:
                 break
+        if not buf:
+            self.log("<<< (no bytes received - check port number, baud, cable)")
         text = ANSI_RE.sub("", buf.decode("ascii", errors="replace"))
         for ln in text.splitlines():
             if ln.strip():
