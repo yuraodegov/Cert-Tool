@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # ============================================================
 # CONFIG
@@ -66,8 +66,19 @@ OK_MARKER = "CMD EXECUTE OK"
 CSR_RE = re.compile(r"-----BEGIN [A-Z ]*CERTIFICATE REQUEST-----.*?"
                     r"-----END [A-Z ]*CERTIFICATE REQUEST-----", re.DOTALL)
 VSN_RE = re.compile(r"VSN\s*:\s*([A-Z0-9]{6,12})")
+# Bar terminal sends ANSI color codes (e.g. ESC[97m) - must not leak into CSR
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 GREEN, BLUE, RED = "#2e7d32", "#1565c0", "#c62828"
+
+# Dark theme palette
+BG = "#1e1e1e"        # window background
+PANEL = "#252526"     # frames
+FIELD = "#2d2d30"     # entries / text areas
+FG = "#d4d4d4"        # text
+FG_DIM = "#8a8a8a"    # disabled text
+BORDER = "#3c3c3c"
+SELECT = "#264f78"
 
 
 # ============================================================
@@ -223,7 +234,7 @@ class Bar:
                     break
             elif buf and not until and time.monotonic() - last > QUIET_GAP:
                 break
-        text = buf.decode("ascii", errors="replace")
+        text = ANSI_RE.sub("", buf.decode("ascii", errors="replace"))
         for ln in text.splitlines():
             if ln.strip():
                 self.log(f"<<< {ln}")
@@ -243,15 +254,61 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_NAME} v{APP_VERSION}")
-        self.minsize(900, 600)
+        self.minsize(960, 600)
+        self.geometry("1040x660")
         self.q = queue.Queue()
         self.busy = False
         self.cert_pem = ""
         self.bar_lines = []
+        self._apply_dark_theme()
         self._build()
         self.refresh_ports()
         self.on_env_change()
         self.after(100, self._drain_queue)
+
+    # ---------- theme ----------
+    def _apply_dark_theme(self):
+        self.configure(bg=BG)
+        st = ttk.Style(self)
+        st.theme_use("clam")  # native Windows theme ignores custom colors
+        st.configure(".", background=BG, foreground=FG, fieldbackground=FIELD,
+                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
+                     troughcolor=PANEL, selectbackground=SELECT, selectforeground=FG)
+        st.configure("TFrame", background=BG)
+        st.configure("TLabelframe", background=BG, bordercolor=BORDER)
+        st.configure("TLabelframe.Label", background=BG, foreground=FG)
+        st.configure("TLabel", background=BG, foreground=FG)
+        st.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG)
+        st.configure("TCombobox", fieldbackground=FIELD, background=PANEL,
+                     foreground=FG, arrowcolor=FG)
+        st.map("TCombobox", fieldbackground=[("readonly", FIELD)],
+               foreground=[("readonly", FG)], selectbackground=[("readonly", FIELD)],
+               selectforeground=[("readonly", FG)])
+        for w in ("TCheckbutton", "TRadiobutton"):
+            st.configure(w, background=BG, foreground=FG, indicatorbackground=FIELD,
+                         indicatorforeground=FG)
+            st.map(w, background=[("active", BG)],
+                   indicatorbackground=[("selected", BLUE), ("active", FIELD)])
+        st.configure("TPanedwindow", background=BG)
+        st.configure("Vertical.TScrollbar", background=PANEL, arrowcolor=FG)
+        # Combobox drop-down list is a plain Tk listbox
+        self.option_add("*TCombobox*Listbox.background", FIELD)
+        self.option_add("*TCombobox*Listbox.foreground", FG)
+        self.option_add("*TCombobox*Listbox.selectBackground", SELECT)
+        self.option_add("*TCombobox*Listbox.selectForeground", FG)
+
+    def _text(self, parent, **kw) -> scrolledtext.ScrolledText:
+        """Dark ScrolledText for log / PEM / tool windows."""
+        t = scrolledtext.ScrolledText(parent, font=("Consolas", 9), bg=FIELD, fg=FG,
+                                      insertbackground=FG, selectbackground=SELECT,
+                                      relief="flat", borderwidth=0, **kw)
+        return t
+
+    def _toplevel(self, title) -> tk.Toplevel:
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.configure(bg=BG)
+        return win
 
     # ---------- layout ----------
     def _build(self):
@@ -336,16 +393,17 @@ class App(tk.Tk):
         body = ttk.PanedWindow(self, orient="horizontal")
         body.pack(fill="both", expand=True, padx=8, pady=6)
         lf = ttk.LabelFrame(body, text="Log")
-        self.log_txt = scrolledtext.ScrolledText(lf, font=("Consolas", 9), height=20)
+        self.log_txt = self._text(lf, height=20)
         self.log_txt.pack(fill="both", expand=True)
         body.add(lf, weight=3)
         pf = ttk.LabelFrame(body, text="Signed PEM")
-        self.pem_txt = scrolledtext.ScrolledText(pf, font=("Consolas", 9), width=66, wrap="none")
+        self.pem_txt = self._text(pf, width=66, wrap="none")
         self.pem_txt.pack(fill="both", expand=True)
         body.add(pf, weight=2)
 
     def _btn(self, parent, text, color, cmd):
         return tk.Button(parent, text=text, bg=color, fg="white", activebackground=color,
+                         activeforeground="white", disabledforeground=FG_DIM,
                          relief="flat", padx=10, pady=3, command=cmd)
 
     def toggle_show(self):
@@ -575,11 +633,10 @@ class App(tk.Tk):
 
     # ---------- dialogs ----------
     def ask_text(self, title, prompt) -> str:
-        win = tk.Toplevel(self)
-        win.title(title)
+        win = self._toplevel(title)
         win.transient(self)
         ttk.Label(win, text=prompt).pack(anchor="w", padx=8, pady=4)
-        txt = scrolledtext.ScrolledText(win, width=70, height=18, font=("Consolas", 9))
+        txt = self._text(win, width=70, height=18)
         txt.pack(fill="both", expand=True, padx=8)
         result = {"v": ""}
 
@@ -592,16 +649,15 @@ class App(tk.Tk):
         return result["v"].strip()
 
     def open_tools(self):
-        win = tk.Toplevel(self)
-        win.title("Base64 Encode / Decode")
+        win = self._toplevel("Base64 Encode / Decode")
         win.minsize(700, 450)
         ttk.Label(win, text="Input").pack(anchor="w", padx=8)
-        src = scrolledtext.ScrolledText(win, height=10, font=("Consolas", 9))
+        src = self._text(win, height=10)
         src.pack(fill="both", expand=True, padx=8)
         bf = ttk.Frame(win)
         bf.pack(pady=4)
         ttk.Label(win, text="Output").pack(anchor="w", padx=8)
-        dst = scrolledtext.ScrolledText(win, height=10, font=("Consolas", 9))
+        dst = self._text(win, height=10)
         dst.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
         def run(fn):
