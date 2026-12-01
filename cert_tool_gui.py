@@ -27,7 +27,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import ttk, messagebox, scrolledtext, filedialog
 
 import requests
 import urllib3
@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.4.0"
 
 # ============================================================
 # CONFIG
@@ -191,13 +191,104 @@ class Api:
         return extract_cert_from_response(r.text)
 
 
+# ============================================================
+# Win32 non-overlapped serial (for RDP-redirected COM ports)
+# pyserial always uses overlapped I/O; the RDP port redirector does not
+# support it -> "GetOverlappedResult failed". Plain blocking I/O works,
+# same as classic terminal programs.
+# ============================================================
+class Win32Serial:
+    def __init__(self, port: str, baud: int):
+        import ctypes
+        from ctypes import wintypes as W
+        self.ct = ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.k = k
+        k.CreateFileW.restype = W.HANDLE
+        k.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, ctypes.c_void_p,
+                                  W.DWORD, W.DWORD, W.HANDLE]
+        for fn in ("ReadFile", "WriteFile"):
+            getattr(k, fn).argtypes = [W.HANDLE, ctypes.c_void_p, W.DWORD,
+                                       ctypes.POINTER(W.DWORD), ctypes.c_void_p]
+            getattr(k, fn).restype = W.BOOL
+        k.CloseHandle.argtypes = [W.HANDLE]
+        k.PurgeComm.argtypes = [W.HANDLE, W.DWORD]
+        k.GetCommState.argtypes = k.SetCommState.argtypes = [W.HANDLE, ctypes.c_void_p]
+        k.SetCommTimeouts.argtypes = [W.HANDLE, ctypes.c_void_p]
+
+        class DCB(ctypes.Structure):
+            _fields_ = [("DCBlength", W.DWORD), ("BaudRate", W.DWORD), ("fBits", W.DWORD),
+                        ("wReserved", W.WORD), ("XonLim", W.WORD), ("XoffLim", W.WORD),
+                        ("ByteSize", W.BYTE), ("Parity", W.BYTE), ("StopBits", W.BYTE),
+                        ("XonChar", ctypes.c_char), ("XoffChar", ctypes.c_char),
+                        ("ErrorChar", ctypes.c_char), ("EofChar", ctypes.c_char),
+                        ("EvtChar", ctypes.c_char), ("wReserved1", W.WORD)]
+
+        class TIMEOUTS(ctypes.Structure):
+            _fields_ = [("ReadIntervalTimeout", W.DWORD),
+                        ("ReadTotalTimeoutMultiplier", W.DWORD),
+                        ("ReadTotalTimeoutConstant", W.DWORD),
+                        ("WriteTotalTimeoutMultiplier", W.DWORD),
+                        ("WriteTotalTimeoutConstant", W.DWORD)]
+
+        GENERIC_RW, OPEN_EXISTING = 0xC0000000, 3
+        h = k.CreateFileW("\\\\.\\" + port, GENERIC_RW, 0, None, OPEN_EXISTING, 0, None)
+        if h is None or h == W.HANDLE(-1).value:
+            raise OSError(f"could not open {port} (simple I/O): WinError {ctypes.get_last_error()}")
+        self.h = h
+
+        dcb = DCB()
+        dcb.DCBlength = ctypes.sizeof(DCB)
+        if not k.GetCommState(h, ctypes.byref(dcb)):
+            self.close()
+            raise OSError(f"GetCommState failed: WinError {ctypes.get_last_error()}")
+        dcb.BaudRate, dcb.ByteSize, dcb.Parity, dcb.StopBits = baud, 8, 0, 0  # 8N1
+        # fBinary=1, no CTS/DSR flow, DTR enable (bits 4-5 = 1), no XON/XOFF,
+        # RTS enable (bits 12-13 = 1) - same line states pyserial sets
+        dcb.fBits = 0x0001 | (1 << 4) | (1 << 12)
+        if not k.SetCommState(h, ctypes.byref(dcb)):
+            self.close()
+            raise OSError(f"SetCommState failed: WinError {ctypes.get_last_error()}")
+
+        to = TIMEOUTS(0xFFFFFFFF, 0xFFFFFFFF, 100, 0, 2000)  # read: return fast, max 100 ms
+        k.SetCommTimeouts(h, ctypes.byref(to))
+        self.reset_input_buffer()
+
+    def write(self, data: bytes) -> int:
+        n = self.ct.c_ulong(0)
+        if not self.k.WriteFile(self.h, data, len(data), self.ct.byref(n), None):
+            raise OSError(f"WriteFile failed: WinError {self.ct.get_last_error()}")
+        return n.value
+
+    def read(self, size: int) -> bytes:
+        buf = self.ct.create_string_buffer(size)
+        n = self.ct.c_ulong(0)
+        if not self.k.ReadFile(self.h, buf, size, self.ct.byref(n), None):
+            raise OSError(f"ReadFile failed: WinError {self.ct.get_last_error()}")
+        return buf.raw[:n.value]
+
+    def reset_input_buffer(self) -> None:
+        self.k.PurgeComm(self.h, 0x0002 | 0x0008)  # RXABORT | RXCLEAR
+
+    def close(self) -> None:
+        if getattr(self, "h", None):
+            self.k.CloseHandle(self.h)
+            self.h = None
+
+
+def open_serial(port: str, simple_io: bool):
+    if simple_io and sys.platform == "win32":
+        return Win32Serial(port, BAUD)
+    return serial.Serial(port, BAUD, timeout=0.1)
+
+
 class Bar:
-    def __init__(self, port: str, log):
+    def __init__(self, port: str, log, simple_io: bool = False):
         self.log = log
-        self.ser = serial.Serial(port, BAUD, timeout=0.1)
+        self.ser = open_serial(port, simple_io)
         time.sleep(0.3)
         self.ser.reset_input_buffer()
-        log(f"Opened {port} @ {BAUD}")
+        log(f"Opened {port} @ {BAUD}" + (" (RDP simple I/O)" if simple_io else ""))
 
     def close(self) -> None:
         try:
@@ -386,6 +477,11 @@ class App(tk.Tk):
         ttk.Radiobutton(fam, text="Legacy Premium 1 / Entry", value="legacy",
                         variable=self.family_var).pack(anchor="w", padx=4)
 
+        self.simple_io = tk.BooleanVar(value=False)
+        ttk.Checkbutton(d, text="RDP port (simple I/O)", variable=self.simple_io).grid(
+            row=4, column=0, columnspan=2, sticky="w", **pad)
+        self.port_cb.bind("<<ComboboxSelected>>", lambda e: self.on_port_change())
+
         self.unlock_on = tk.BooleanVar(value=False)
         ttk.Checkbutton(d, text="Unlock port, code:", variable=self.unlock_on).grid(
             row=3, column=0, sticky="w", **pad)
@@ -406,6 +502,13 @@ class App(tk.Tk):
             side="left", padx=8)
         self._btn(a, "Encode / Decode", BLUE, self.open_tools).pack(side="right", padx=4)
         self._btn(a, "Open folder", BLUE, self.open_folder).pack(side="right", padx=4)
+
+        # Split workflow (bar on one PC, server on another / VM)
+        a2 = ttk.Frame(self)
+        a2.pack(fill="x", padx=8)
+        ttk.Label(a2, text="Split mode:").pack(side="left", padx=4)
+        self._btn(a2, "GET CSR ONLY (copy)", BLUE, self.do_csr_only).pack(side="left", padx=4, pady=2)
+        self._btn(a2, "LOAD PEM FILE TO BAR", BLUE, self.do_load_file).pack(side="left", padx=4)
 
         self.status_var = tk.StringVar(value="Ready")
         ttk.Label(self, textvariable=self.status_var, anchor="w").pack(fill="x", padx=12)
@@ -484,6 +587,11 @@ class App(tk.Tk):
                 self.q.put(("status", f"{title}: done"))
             except Exception as e:
                 self.log(f"ERROR: {e}")
+                msg = str(e)
+                if "FileNotFound" in msg or "Access is denied" in msg or "WinError 5" in msg:
+                    self.log("Hint: port is busy (close it in the other terminal) or no longer present")
+                if "GetOverlappedResult" in msg:
+                    self.log("Hint: RDP-redirected port - tick 'RDP port (simple I/O)' and retry")
                 self.q.put(("status", f"{title}: ERROR"))
             finally:
                 self.busy = False
@@ -511,13 +619,22 @@ class App(tk.Tk):
     def refresh_ports(self):
         found = {p.device: p.description for p in serial.tools.list_ports.comports()}
         # RDP-redirected COM ports are not in SetupAPI scan, only in SERIALCOMM registry
+        self.registry_only = set()
         for name in registry_com_ports():
-            found.setdefault(name, "registry / RDP redirected")
+            if name not in found:
+                found[name] = "registry / RDP redirected"
+                self.registry_only.add(name)
         vals = [f"{dev} - {desc}" for dev, desc in sorted(found.items())]
         self.port_cb["values"] = vals
         if vals and self.port_var.get() not in vals:
             self.port_var.set(vals[0])
         self.log(f"COM ports: {', '.join(found) or 'none'}")
+        self.on_port_change()
+
+    def on_port_change(self):
+        """Registry-only ports are RDP-redirected: they need simple (non-overlapped) I/O."""
+        p = self.port_var.get().split(" - ")[0].strip()
+        self.simple_io.set(p in getattr(self, "registry_only", set()))
 
     def port(self) -> str:
         p = self.port_var.get().split(" - ")[0].strip()
@@ -545,6 +662,7 @@ class App(tk.Tk):
         self.run_bg("Test", job)
 
     def do_read_vsn(self):
+        sio = self.simple_io.get()
         try:
             port = self.port()
         except Exception as e:
@@ -552,7 +670,7 @@ class App(tk.Tk):
             return
 
         def job():
-            bar = Bar(port, self.log)
+            bar = Bar(port, self.log, sio)
             try:
                 m = VSN_RE.search(bar.cmd("get_vsn"))
                 if not m:
@@ -562,6 +680,71 @@ class App(tk.Tk):
             finally:
                 bar.close()
         self.run_bg("Read VSN", job)
+
+    def _read_csr(self, port, vsn, legacy, unlock, sio=False) -> str:
+        """Worker thread: talk to the bar and return clean CSR PEM."""
+        bar = Bar(port, self.log, sio)
+        try:
+            if unlock:
+                bar.cmd(f"debug_on_ram={unlock}", show="debug_on_ram=****")
+            if legacy:
+                self.log("Legacy: generating keys in slots 0..3")
+                for slot in range(4):
+                    bar.cmd(f"{slot} generatekey")
+            resp = bar.cmd(f"generatecsr {vsn} 0", until="END NEW CERTIFICATE REQUEST", timeout=20)
+        finally:
+            bar.close()
+        m = CSR_RE.search(resp)
+        if not m:
+            raise RuntimeError("CSR not found in bar output")
+        return normalize_pem(m.group(0))
+
+    def do_csr_only(self):
+        try:
+            vsn, port = self.vsn(), self.port()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        legacy = self.family_var.get() == "legacy"
+        unlock = self.unlock_var.get().strip() if self.unlock_on.get() else ""
+        sio = self.simple_io.get()
+
+        def job():
+            csr = self._read_csr(port, vsn, legacy, unlock, sio)
+            save(OUT_DIR / f"{vsn}.csr", csr, self.log)
+
+            def to_clip():
+                self.clipboard_clear()
+                self.clipboard_append(csr)
+                messagebox.showinfo(APP_NAME, f"CSR for {vsn} copied to clipboard\n"
+                                    f"and saved to {OUT_DIR / (vsn + '.csr')}\n\n"
+                                    "Paste it on the VM: Offline (paste CSR) -> START")
+            self.q.put(("call", to_clip))
+        self.run_bg("Get CSR", job)
+
+    def do_load_file(self):
+        try:
+            vsn, port = self.vsn(), self.port()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        path = filedialog.askopenfilename(
+            title="Select signed certificate", initialdir=str(OUT_DIR) if OUT_DIR.exists() else None,
+            filetypes=[("Certificate", "*.pem *.crt *.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        text = Path(path).read_text(encoding="ascii", errors="replace")
+        m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", text, re.DOTALL)
+        if not m:
+            messagebox.showerror(APP_NAME, "No certificate found in the file")
+            return
+        if vsn not in Path(path).name.upper() and not messagebox.askyesno(
+                APP_NAME, f"File name does not contain VSN {vsn}.\nLoad anyway?"):
+            return
+        self.bar_lines = build_bar_lines(vsn, normalize_pem(m.group(0)),
+                                         self.family_var.get() == "legacy")
+        self.q.put(("pem", normalize_pem(m.group(0))))
+        self.do_load()
 
     def do_start(self):
         try:
@@ -582,6 +765,7 @@ class App(tk.Tk):
                                    "Make sure the bar is DISCONNECTED from the cloud."):
             return
         unlock = self.unlock_var.get().strip() if self.unlock_on.get() else ""
+        sio = self.simple_io.get()
         self.q.put(("load_enable", False))
 
         def job():
@@ -592,22 +776,7 @@ class App(tk.Tk):
                     raise RuntimeError("Pasted text is not a CSR")
                 csr = normalize_pem(m.group(0))
             else:
-                bar = Bar(port, self.log)
-                try:
-                    if unlock:
-                        bar.cmd(f"debug_on_ram={unlock}", show="debug_on_ram=****")
-                    if legacy:
-                        self.log("Legacy: generating keys in slots 0..3")
-                        for slot in range(4):
-                            bar.cmd(f"{slot} generatekey")
-                    resp = bar.cmd(f"generatecsr {vsn} 0",
-                                   until="END NEW CERTIFICATE REQUEST", timeout=20)
-                finally:
-                    bar.close()
-                m = CSR_RE.search(resp)
-                if not m:
-                    raise RuntimeError("CSR not found in bar output")
-                csr = normalize_pem(m.group(0))
+                csr = self._read_csr(port, vsn, legacy, unlock, sio)
             save(OUT_DIR / f"{vsn}.csr", csr, self.log)
 
             cert = api.sign_csr(vsn, csr)
@@ -632,13 +801,18 @@ class App(tk.Tk):
                                    f"First line: {self.bar_lines[0]}"):
             return
         lines = list(self.bar_lines)
+        sio = self.simple_io.get()
 
         def job():
-            bar = Bar(port, self.log)
+            bar = Bar(port, self.log, sio)
             try:
                 resp = bar.send_lines(lines, until=OK_MARKER)
             finally:
                 bar.close()
+            bad = [ln for ln in resp.splitlines()
+                   if re.search(r"bad command|error|fail", ln, re.IGNORECASE)]
+            if bad:
+                raise RuntimeError(f"Bar reported a problem: {bad[0].strip()}")
             if OK_MARKER in resp:
                 self.log(f"SUCCESS: {OK_MARKER}")
                 self.q.put(("call", lambda: messagebox.showinfo(
