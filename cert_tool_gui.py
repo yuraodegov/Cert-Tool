@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 
 # ============================================================
 # CONFIG
@@ -291,9 +291,29 @@ class Bar:
     def __init__(self, port: str, log, simple_io: bool = False):
         self.log = log
         self.ser = open_serial(port, simple_io)
-        time.sleep(0.3)
-        self.ser.reset_input_buffer()
         log(f"Opened {port} @ {BAUD}" + (" (RDP simple I/O)" if simple_io else ""))
+        self._wait_if_rebooting()
+        self.ser.reset_input_buffer()
+
+    def _wait_if_rebooting(self) -> None:
+        """ESP32 auto-reset: DTR/RTS toggling on port open can reboot the bar.
+        If boot log appears, wait until it goes quiet before sending commands."""
+        buf = b""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.8:
+            buf += self.ser.read(1024)
+        text = buf.decode("ascii", errors="replace")
+        if "rst:" not in text and "ets " not in text and "boot:" not in text:
+            return
+        self.log("Bar rebooted on port open (DTR/RTS) - waiting for boot to finish...")
+        last = time.monotonic()
+        while time.monotonic() - t0 < 15.0:
+            chunk = self.ser.read(1024)
+            if chunk:
+                last = time.monotonic()
+            elif time.monotonic() - last > 2.0:
+                break
+        self.log(f"Boot finished after {time.monotonic() - t0:.1f} s")
 
     def close(self) -> None:
         try:
