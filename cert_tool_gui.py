@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""
+cert_tool_gui.py - Water Bar certificate provisioning tool (Tkinter GUI).
+
+Flow (per the "Certificate creation process" doc):
+  CSR from bar ("generatecsr <VSN> 0")  ->  base64(PEM)  ->  POST signCSR
+  ->  base64-decode response  ->  <VSN>.pem  ->  "set_crtver 0 [VSN]" + PEM to bar
+
+Secrets are never stored in code or on disk:
+  API key       - field in the window, or STRAUSS_API_TOKEN env var
+  Unlock code   - field in the window, or BAR_DEBUG_UNLOCK env var
+
+Build (folder build - Cortex XDR blocks onefile):
+  python -m PyInstaller --noconfirm --clean --onedir --noconsole --name CertTool
+         --hidden-import serial.tools.list_ports cert_tool_gui.py
+"""
+
+import base64
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+
+import requests
+import urllib3
+import serial
+import serial.tools.list_ports
+
+# Internal endpoint: self-signed / intercepted cert - verification off on purpose
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+APP_NAME = "Water Bar Cert Tool"
+APP_VERSION = "1.0.0"
+
+# ============================================================
+# CONFIG
+# ============================================================
+ENVIRONMENTS = {
+    # Confirmed in the process doc (the "costumer" spelling is real)
+    "TST": {"api_base": "https://sweltstcostumerapp.strauss-water.com",
+            "login_url": None, "auth": "key"},
+    # Unverified: login works from the VM, signCSR returned 403 with op1 token
+    "DEV": {"api_base": "https://sweldevoperatorappv3.azurewebsites.net",
+            "login_url": "https://sweldevoperatorappv3.azurewebsites.net/public/internal/login",
+            "auth": "login"},
+}
+SIGN_PATH = "/techapp/api/v1/device/{vsn}/signCSR"
+
+BAUD = 115200
+EOL = b"\r"              # device expects CR, not CRLF (CRLF -> "Bad command")
+CMD_TIMEOUT = 10.0
+QUIET_GAP = 0.8
+LINE_DELAY = 0.05
+HTTP_TIMEOUT = 30
+OUT_DIR = Path.home() / "Documents" / "CertTool"
+OK_MARKER = "CMD EXECUTE OK"
+
+CSR_RE = re.compile(r"-----BEGIN [A-Z ]*CERTIFICATE REQUEST-----.*?"
+                    r"-----END [A-Z ]*CERTIFICATE REQUEST-----", re.DOTALL)
+VSN_RE = re.compile(r"VSN\s*:\s*([A-Z0-9]{6,12})")
+
+GREEN, BLUE, RED = "#2e7d32", "#1565c0", "#c62828"
+
+
+# ============================================================
+# CORE (no GUI code here)
+# ============================================================
+def normalize_pem(text: str) -> str:
+    """Keep only non-empty stripped lines, LF endings."""
+    lines = [ln.strip() for ln in text.replace("\r", "\n").split("\n")]
+    return "\n".join(ln for ln in lines if ln) + "\n"
+
+
+def b64_encode_text(text: str) -> str:
+    return base64.b64encode(text.encode("ascii")).decode("ascii")
+
+
+def b64_decode_text(b64: str) -> str:
+    b64 = "".join(b64.split())
+    b64 += "=" * (-len(b64) % 4)
+    return base64.b64decode(b64).decode("ascii", errors="replace")
+
+
+def redact(s: str) -> str:
+    return s[:4] + "..." + s[-4:] if len(s) > 12 else "***"
+
+
+def extract_cert_from_response(body: str) -> str:
+    """Response = base64 of signed cert: raw text, JSON string or JSON object."""
+    value = body.strip()
+    try:
+        data = json.loads(value)
+        if isinstance(data, str):
+            value = data
+        elif isinstance(data, dict):
+            for k in ("certificate", "cert", "signedCertificate", "signed_cert", "pem", "data"):
+                if data.get(k):
+                    value = data[k]
+                    break
+            else:
+                raise RuntimeError(f"Unknown response JSON keys: {list(data)}")
+    except json.JSONDecodeError:
+        pass
+    value = value.strip().strip('"')
+    pem = value if value.startswith("-----BEGIN") else b64_decode_text(value)
+    if "-----BEGIN CERTIFICATE-----" not in pem:
+        raise RuntimeError(f"Decoded response is not a certificate:\n{pem[:200]}")
+    return normalize_pem(pem)
+
+
+def build_bar_lines(vsn: str, cert_pem: str, legacy: bool) -> list:
+    head = f"set_crtver 0 {vsn}" if legacy else "set_crtver 0"
+    return [head] + [ln for ln in cert_pem.splitlines() if ln.strip()]
+
+
+class Api:
+    def __init__(self, env_name: str, log):
+        self.env = ENVIRONMENTS[env_name]
+        self.log = log
+        self.auth_header = ""
+        self.session = requests.Session()
+        self.session.verify = False
+
+    def set_key(self, key: str) -> None:
+        # Doc: header "Authorization: <key>" - raw key, no "Bearer"
+        self.auth_header = key.strip()
+
+    def login(self, user: str, pwd: str) -> None:
+        url = self.env["login_url"]
+        self.log(f"POST {url}")
+        r = self.session.post(url, json={"username": user, "password": pwd}, timeout=HTTP_TIMEOUT)
+        if r.status_code != 200:
+            raise RuntimeError(f"Login failed: HTTP {r.status_code} {r.text[:200]}")
+        token = r.json().get("access_token")
+        if not token:
+            raise RuntimeError("No access_token in login response")
+        self.auth_header = f"Bearer {token}"
+        self.log(f"Login OK, token {redact(token)}")
+
+    def test(self) -> bool:
+        url = self.env["api_base"] + "/"
+        try:
+            r = self.session.get(url, timeout=HTTP_TIMEOUT)
+        except requests.RequestException as e:
+            self.log(f"Host NOT reachable: {e.__class__.__name__}")
+            self.log("Hint: DEV is a private endpoint - run from VM / VPN / work network")
+            return False
+        self.log(f"GET {url} -> HTTP {r.status_code}, Server: {r.headers.get('Server', '?')}")
+        body = r.text.lower()
+        if "azure ai search" in body or "search service" in body:
+            self.log("WARNING: answer looks like Azure AI Search - wrong host/routing")
+            return False
+        if "cloudflare" in body and r.status_code == 403:
+            self.log("WARNING: blocked by Cloudflare WAF")
+            return False
+        self.log("Host reachable")
+        return True
+
+    def sign_csr(self, vsn: str, csr_pem: str) -> str:
+        if not self.auth_header:
+            raise RuntimeError("No API key / not logged in")
+        url = self.env["api_base"] + SIGN_PATH.format(vsn=vsn)
+        # Doc: base64 of the WHOLE PEM including BEGIN/END lines
+        payload = {"csr": b64_encode_text(csr_pem)}
+        headers = {"Authorization": self.auth_header, "Content-Type": "application/json"}
+        self.log(f"POST {url}")
+        r = self.session.post(url, json=payload, headers=headers, timeout=HTTP_TIMEOUT)
+        self.log(f"HTTP {r.status_code}, {len(r.content)} bytes, "
+                 f"Request-Id: {r.headers.get('Request-Id', '-')}")
+        if r.status_code != 200:
+            raise RuntimeError(f"signCSR failed: HTTP {r.status_code} {r.text[:300]}")
+        return extract_cert_from_response(r.text)
+
+
+class Bar:
+    def __init__(self, port: str, log):
+        self.log = log
+        self.ser = serial.Serial(port, BAUD, timeout=0.1)
+        time.sleep(0.3)
+        self.ser.reset_input_buffer()
+        log(f"Opened {port} @ {BAUD}")
+
+    def close(self) -> None:
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+    def cmd(self, command: str, until: str = None, timeout: float = CMD_TIMEOUT,
+            show: str = None) -> str:
+        self.ser.reset_input_buffer()
+        self.ser.write(command.encode("ascii") + EOL)
+        self.log(f">>> {show or command}")
+        return self._read(until, timeout)
+
+    def send_lines(self, lines: list, until: str, timeout: float = 15.0) -> str:
+        self.ser.reset_input_buffer()
+        for ln in lines:
+            self.ser.write(ln.encode("ascii") + EOL)
+            time.sleep(LINE_DELAY)
+        self.log(f">>> ({len(lines)} lines sent)")
+        return self._read(until, timeout)
+
+    def _read(self, until, timeout) -> str:
+        buf = b""
+        start = last = time.monotonic()
+        while time.monotonic() - start < timeout:
+            chunk = self.ser.read(1024)
+            if chunk:
+                buf += chunk
+                last = time.monotonic()
+                if until and until in buf.decode("ascii", errors="replace"):
+                    time.sleep(0.2)
+                    buf += self.ser.read(4096)
+                    break
+            elif buf and not until and time.monotonic() - last > QUIET_GAP:
+                break
+        text = buf.decode("ascii", errors="replace")
+        for ln in text.splitlines():
+            if ln.strip():
+                self.log(f"<<< {ln}")
+        return text
+
+
+def save(path: Path, text: str, log) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="ascii", newline="\n")
+    log(f"Saved {path}")
+
+
+# ============================================================
+# GUI
+# ============================================================
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(f"{APP_NAME} v{APP_VERSION}")
+        self.minsize(900, 600)
+        self.q = queue.Queue()
+        self.busy = False
+        self.cert_pem = ""
+        self.bar_lines = []
+        self._build()
+        self.refresh_ports()
+        self.on_env_change()
+        self.after(100, self._drain_queue)
+
+    # ---------- layout ----------
+    def _build(self):
+        pad = {"padx": 6, "pady": 3}
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=8, pady=6)
+        top.columnconfigure(1, weight=1)
+
+        # Connection / auth
+        c = ttk.LabelFrame(top, text="1. Server")
+        c.grid(row=0, column=0, sticky="nsew", **pad)
+        ttk.Label(c, text="Environment").grid(row=0, column=0, sticky="w", **pad)
+        self.env_var = tk.StringVar(value="TST")
+        env_cb = ttk.Combobox(c, textvariable=self.env_var, values=list(ENVIRONMENTS),
+                              state="readonly", width=8)
+        env_cb.grid(row=0, column=1, sticky="w", **pad)
+        env_cb.bind("<<ComboboxSelected>>", lambda e: self.on_env_change())
+
+        self.key_lbl = ttk.Label(c, text="API key")
+        self.key_var = tk.StringVar(value=os.environ.get("STRAUSS_API_TOKEN", ""))
+        self.key_ent = ttk.Entry(c, textvariable=self.key_var, show="*", width=22)
+        self.user_lbl = ttk.Label(c, text="User")
+        self.user_var = tk.StringVar(value="op1")
+        self.user_ent = ttk.Entry(c, textvariable=self.user_var, width=22)
+        self.pwd_lbl = ttk.Label(c, text="Password")
+        self.pwd_var = tk.StringVar()
+        self.pwd_ent = ttk.Entry(c, textvariable=self.pwd_var, show="*", width=22)
+        self.show_var = tk.BooleanVar()
+        ttk.Checkbutton(c, text="show", variable=self.show_var,
+                        command=self.toggle_show).grid(row=1, column=2, **pad)
+        self._btn(c, "Test sign-in", BLUE, self.do_test).grid(row=3, column=0, columnspan=3,
+                                                               sticky="ew", **pad)
+
+        # Device
+        d = ttk.LabelFrame(top, text="2. Bar")
+        d.grid(row=0, column=1, sticky="nsew", **pad)
+        ttk.Label(d, text="COM port").grid(row=0, column=0, sticky="w", **pad)
+        self.port_var = tk.StringVar()
+        self.port_cb = ttk.Combobox(d, textvariable=self.port_var, state="readonly", width=22)
+        self.port_cb.grid(row=0, column=1, sticky="w", **pad)
+        self._btn(d, "Refresh", BLUE, self.refresh_ports).grid(row=0, column=2, **pad)
+
+        ttk.Label(d, text="VSN").grid(row=1, column=0, sticky="w", **pad)
+        self.vsn_var = tk.StringVar()
+        ttk.Entry(d, textvariable=self.vsn_var, width=16).grid(row=1, column=1, sticky="w", **pad)
+        self._btn(d, "Read VSN", BLUE, self.do_read_vsn).grid(row=1, column=2, **pad)
+
+        ttk.Label(d, text="Bar family").grid(row=2, column=0, sticky="w", **pad)
+        self.family_var = tk.StringVar(value="new")
+        fam = ttk.Frame(d)
+        fam.grid(row=2, column=1, columnspan=2, sticky="w")
+        ttk.Radiobutton(fam, text="HMI2 / HMI3 / Shabbat", value="new",
+                        variable=self.family_var).pack(anchor="w", padx=4)
+        ttk.Radiobutton(fam, text="Legacy Premium 1 / Entry", value="legacy",
+                        variable=self.family_var).pack(anchor="w", padx=4)
+
+        self.unlock_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(d, text="Unlock port, code:", variable=self.unlock_on).grid(
+            row=3, column=0, sticky="w", **pad)
+        self.unlock_var = tk.StringVar(value=os.environ.get("BAR_DEBUG_UNLOCK", ""))
+        ttk.Entry(d, textvariable=self.unlock_var, show="*", width=16).grid(
+            row=3, column=1, sticky="w", **pad)
+
+        # Actions - on top so they are never cut off at 150% scaling
+        a = ttk.Frame(self)
+        a.pack(fill="x", padx=8)
+        self.start_btn = self._btn(a, "START  (CSR -> sign -> PEM)", GREEN, self.do_start)
+        self.start_btn.pack(side="left", padx=4, pady=4)
+        self.load_btn = self._btn(a, "LOAD PEM TO BAR", GREEN, self.do_load)
+        self.load_btn.pack(side="left", padx=4)
+        self.load_btn.config(state="disabled")
+        self.offline_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(a, text="Offline (paste CSR)", variable=self.offline_var).pack(
+            side="left", padx=8)
+        self._btn(a, "Encode / Decode", BLUE, self.open_tools).pack(side="right", padx=4)
+        self._btn(a, "Open folder", BLUE, self.open_folder).pack(side="right", padx=4)
+
+        self.status_var = tk.StringVar(value="Ready")
+        ttk.Label(self, textvariable=self.status_var, anchor="w").pack(fill="x", padx=12)
+
+        # Log + PEM
+        body = ttk.PanedWindow(self, orient="horizontal")
+        body.pack(fill="both", expand=True, padx=8, pady=6)
+        lf = ttk.LabelFrame(body, text="Log")
+        self.log_txt = scrolledtext.ScrolledText(lf, font=("Consolas", 9), height=20)
+        self.log_txt.pack(fill="both", expand=True)
+        body.add(lf, weight=3)
+        pf = ttk.LabelFrame(body, text="Signed PEM")
+        self.pem_txt = scrolledtext.ScrolledText(pf, font=("Consolas", 9), width=66, wrap="none")
+        self.pem_txt.pack(fill="both", expand=True)
+        body.add(pf, weight=2)
+
+    def _btn(self, parent, text, color, cmd):
+        return tk.Button(parent, text=text, bg=color, fg="white", activebackground=color,
+                         relief="flat", padx=10, pady=3, command=cmd)
+
+    def toggle_show(self):
+        ch = "" if self.show_var.get() else "*"
+        self.key_ent.config(show=ch)
+        self.pwd_ent.config(show=ch)
+
+    def on_env_change(self):
+        for w in (self.key_lbl, self.key_ent, self.user_lbl, self.user_ent,
+                  self.pwd_lbl, self.pwd_ent):
+            w.grid_remove()
+        if ENVIRONMENTS[self.env_var.get()]["auth"] == "key":
+            self.key_lbl.grid(row=1, column=0, sticky="w", padx=6, pady=3)
+            self.key_ent.grid(row=1, column=1, sticky="w", padx=6, pady=3)
+        else:
+            self.user_lbl.grid(row=1, column=0, sticky="w", padx=6, pady=3)
+            self.user_ent.grid(row=1, column=1, sticky="w", padx=6, pady=3)
+            self.pwd_lbl.grid(row=2, column=0, sticky="w", padx=6, pady=3)
+            self.pwd_ent.grid(row=2, column=1, sticky="w", padx=6, pady=3)
+
+    # ---------- thread-safe log / UI ----------
+    def log(self, msg: str):
+        self.q.put(("log", f"[{datetime.now():%H:%M:%S}] {msg}"))
+
+    def _drain_queue(self):
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                if kind == "log":
+                    self.log_txt.insert("end", val + "\n")
+                    self.log_txt.see("end")
+                elif kind == "status":
+                    self.status_var.set(val)
+                elif kind == "pem":
+                    self.pem_txt.delete("1.0", "end")
+                    self.pem_txt.insert("1.0", val)
+                elif kind == "vsn":
+                    self.vsn_var.set(val)
+                elif kind == "load_enable":
+                    self.load_btn.config(state="normal" if val else "disabled")
+                elif kind == "call":
+                    val()
+        except queue.Empty:
+            pass
+        self.after(100, self._drain_queue)
+
+    def run_bg(self, title, fn):
+        if self.busy:
+            messagebox.showinfo(APP_NAME, "Operation in progress, please wait")
+            return
+        self.busy = True
+        self.q.put(("status", f"{title}..."))
+
+        def worker():
+            try:
+                fn()
+                self.q.put(("status", f"{title}: done"))
+            except Exception as e:
+                self.log(f"ERROR: {e}")
+                self.q.put(("status", f"{title}: ERROR"))
+            finally:
+                self.busy = False
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------- helpers ----------
+    def auth_params(self) -> dict:
+        """Read Tk variables on the main thread only (Tk is not thread-safe)."""
+        env = self.env_var.get()
+        p = {"env": env, "key": self.key_var.get().strip(),
+             "user": self.user_var.get().strip(), "pwd": self.pwd_var.get()}
+        if ENVIRONMENTS[env]["auth"] == "key" and not p["key"]:
+            raise RuntimeError("Enter API key")
+        return p
+
+    def make_api(self, p: dict) -> Api:
+        """Runs in worker thread - uses only plain values from auth_params()."""
+        api = Api(p["env"], self.log)
+        if api.env["auth"] == "key":
+            api.set_key(p["key"])
+        else:
+            api.login(p["user"], p["pwd"])
+        return api
+
+    def refresh_ports(self):
+        ports = list(serial.tools.list_ports.comports())
+        vals = [f"{p.device} - {p.description}" for p in ports]
+        self.port_cb["values"] = vals
+        if vals and self.port_var.get() not in vals:
+            self.port_var.set(vals[0])
+        self.log(f"COM ports: {len(vals)} found")
+
+    def port(self) -> str:
+        p = self.port_var.get().split(" - ")[0].strip()
+        if not p:
+            raise RuntimeError("Select COM port")
+        return p
+
+    def vsn(self) -> str:
+        v = self.vsn_var.get().strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{6,12}", v):
+            raise RuntimeError("Enter valid VSN (e.g. S001013F)")
+        return v
+
+    # ---------- actions ----------
+    def do_test(self):
+        try:
+            p = self.auth_params()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+
+        def job():
+            api = self.make_api(p)
+            api.test()
+        self.run_bg("Test", job)
+
+    def do_read_vsn(self):
+        try:
+            port = self.port()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+
+        def job():
+            bar = Bar(port, self.log)
+            try:
+                m = VSN_RE.search(bar.cmd("get_vsn"))
+                if not m:
+                    raise RuntimeError("VSN not found in bar answer")
+                self.q.put(("vsn", m.group(1)))
+                self.log(f"VSN = {m.group(1)}")
+            finally:
+                bar.close()
+        self.run_bg("Read VSN", job)
+
+    def do_start(self):
+        try:
+            vsn = self.vsn()
+            offline = self.offline_var.get()
+            port = None if offline else self.port()
+            p = self.auth_params()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        csr_pasted = ""
+        if offline:
+            csr_pasted = self.ask_text("Paste CSR", "Paste CSR PEM from the bar terminal:")
+            if not csr_pasted:
+                return
+        legacy = self.family_var.get() == "legacy"
+        if not messagebox.askyesno(APP_NAME, f"Start for {vsn}?\n\n"
+                                   "Make sure the bar is DISCONNECTED from the cloud."):
+            return
+        unlock = self.unlock_var.get().strip() if self.unlock_on.get() else ""
+        self.q.put(("load_enable", False))
+
+        def job():
+            api = self.make_api(p)
+            if offline:
+                m = CSR_RE.search(csr_pasted)
+                if not m:
+                    raise RuntimeError("Pasted text is not a CSR")
+                csr = normalize_pem(m.group(0))
+            else:
+                bar = Bar(port, self.log)
+                try:
+                    if unlock:
+                        bar.cmd(f"debug_on_ram={unlock}", show="debug_on_ram=****")
+                    if legacy:
+                        self.log("Legacy: generating keys in slots 0..3")
+                        for slot in range(4):
+                            bar.cmd(f"{slot} generatekey")
+                    resp = bar.cmd(f"generatecsr {vsn} 0",
+                                   until="END NEW CERTIFICATE REQUEST", timeout=20)
+                finally:
+                    bar.close()
+                m = CSR_RE.search(resp)
+                if not m:
+                    raise RuntimeError("CSR not found in bar output")
+                csr = normalize_pem(m.group(0))
+            save(OUT_DIR / f"{vsn}.csr", csr, self.log)
+
+            cert = api.sign_csr(vsn, csr)
+            save(OUT_DIR / f"{vsn}.pem", cert, self.log)
+            self.q.put(("pem", cert))
+
+            self.bar_lines = build_bar_lines(vsn, cert, legacy)
+            save(OUT_DIR / f"{vsn}_bar.txt", "\n".join(self.bar_lines) + "\n", self.log)
+            self.log("Certificate ready. Press LOAD PEM TO BAR.")
+            self.q.put(("load_enable", True))
+        self.run_bg("START", job)
+
+    def do_load(self):
+        if not self.bar_lines:
+            return
+        try:
+            port = self.port()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        if not messagebox.askyesno(APP_NAME, f"Write certificate to bar on {port}?\n\n"
+                                   f"First line: {self.bar_lines[0]}"):
+            return
+        lines = list(self.bar_lines)
+
+        def job():
+            bar = Bar(port, self.log)
+            try:
+                resp = bar.send_lines(lines, until=OK_MARKER)
+            finally:
+                bar.close()
+            if OK_MARKER in resp:
+                self.log(f"SUCCESS: {OK_MARKER}")
+                self.q.put(("call", lambda: messagebox.showinfo(
+                    APP_NAME, "Certificate loaded: CMD EXECUTE OK\n\n"
+                              "Next: cloud registration per the cloud doc.")))
+            else:
+                raise RuntimeError(f"No '{OK_MARKER}' - bar file kept in {OUT_DIR}")
+        self.run_bg("Load", job)
+
+    def open_folder(self):
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(OUT_DIR)
+        else:
+            subprocess.Popen(["xdg-open", str(OUT_DIR)])
+
+    # ---------- dialogs ----------
+    def ask_text(self, title, prompt) -> str:
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        ttk.Label(win, text=prompt).pack(anchor="w", padx=8, pady=4)
+        txt = scrolledtext.ScrolledText(win, width=70, height=18, font=("Consolas", 9))
+        txt.pack(fill="both", expand=True, padx=8)
+        result = {"v": ""}
+
+        def ok():
+            result["v"] = txt.get("1.0", "end")
+            win.destroy()
+        self._btn(win, "OK", GREEN, ok).pack(pady=6)
+        win.grab_set()
+        self.wait_window(win)
+        return result["v"].strip()
+
+    def open_tools(self):
+        win = tk.Toplevel(self)
+        win.title("Base64 Encode / Decode")
+        win.minsize(700, 450)
+        ttk.Label(win, text="Input").pack(anchor="w", padx=8)
+        src = scrolledtext.ScrolledText(win, height=10, font=("Consolas", 9))
+        src.pack(fill="both", expand=True, padx=8)
+        bf = ttk.Frame(win)
+        bf.pack(pady=4)
+        ttk.Label(win, text="Output").pack(anchor="w", padx=8)
+        dst = scrolledtext.ScrolledText(win, height=10, font=("Consolas", 9))
+        dst.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        def run(fn):
+            try:
+                out = fn(src.get("1.0", "end"))
+            except Exception as e:
+                out = f"ERROR: {e}"
+            dst.delete("1.0", "end")
+            dst.insert("1.0", out)
+
+        def copy():
+            win.clipboard_clear()
+            win.clipboard_append(dst.get("1.0", "end").strip())
+        self._btn(bf, "ENCODE (PEM -> base64)", BLUE,
+                  lambda: run(lambda s: b64_encode_text(normalize_pem(s)))).pack(side="left", padx=4)
+        self._btn(bf, "DECODE (base64 -> PEM)", BLUE,
+                  lambda: run(b64_decode_text)).pack(side="left", padx=4)
+        self._btn(bf, "Copy output", GREEN, copy).pack(side="left", padx=4)
+
+
+if __name__ == "__main__":
+    App().mainloop()
