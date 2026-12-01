@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 
 # ============================================================
 # CONFIG
@@ -290,30 +290,37 @@ def open_serial(port: str, simple_io: bool):
 class Bar:
     def __init__(self, port: str, log, simple_io: bool = False):
         self.log = log
+        self.port = port
+        self.simple_io = simple_io
+        self.unlocked = False
         self.ser = open_serial(port, simple_io)
+        # RDP delivers data in delayed bursts - need a longer silence to call it "done"
+        self.quiet_gap = 2.5 if simple_io else QUIET_GAP
         log(f"Opened {port} @ {BAUD}" + (" (RDP simple I/O)" if simple_io else ""))
-        self._wait_if_rebooting()
-        self.ser.reset_input_buffer()
 
-    def _wait_if_rebooting(self) -> None:
-        """ESP32 auto-reset: DTR/RTS toggling on port open can reboot the bar.
-        If boot log appears, wait until it goes quiet before sending commands."""
-        buf = b""
-        t0 = time.monotonic()
-        while time.monotonic() - t0 < 0.8:
-            buf += self.ser.read(1024)
-        text = buf.decode("ascii", errors="replace")
-        if "rst:" not in text and "ets " not in text and "boot:" not in text:
-            return
-        self.log("Bar rebooted on port open (DTR/RTS) - waiting for boot to finish...")
-        last = time.monotonic()
-        while time.monotonic() - t0 < 15.0:
+    def settle(self, first_wait: float, quiet: float, max_wait: float = 40.0) -> bool:
+        """Wait for the bar to go quiet after port open.
+        ESP32 auto-reset (DTR/RTS) may reboot it; over RDP the boot log arrives
+        several seconds late. Returns True if a reboot was detected."""
+        t0 = last = time.monotonic()
+        got_any, rebooted = False, False
+        while time.monotonic() - t0 < max_wait:
             chunk = self.ser.read(1024)
+            now = time.monotonic()
             if chunk:
-                last = time.monotonic()
-            elif time.monotonic() - last > 2.0:
-                break
-        self.log(f"Boot finished after {time.monotonic() - t0:.1f} s")
+                got_any, last = True, now
+                t = chunk.decode("ascii", errors="replace")
+                if not rebooted and any(m in t for m in ("rst:", "ets ", "cpu_start", "app_main")):
+                    rebooted = True
+                    self.log("Bar is rebooting (port open toggles DTR/RTS) - waiting...")
+            elif not got_any and now - t0 > first_wait:
+                break                     # nothing at all - bar is idle
+            elif got_any and now - last > quiet:
+                break                     # output stopped
+        self.log(f"Bar settled after {time.monotonic() - t0:.1f} s"
+                 + (" (rebooted)" if rebooted else ""))
+        self.ser.reset_input_buffer()
+        return rebooted
 
     def close(self) -> None:
         try:
@@ -348,7 +355,7 @@ class Bar:
                     time.sleep(0.2)
                     buf += self.ser.read(4096)
                     break
-            elif buf and not until and time.monotonic() - last > QUIET_GAP:
+            elif buf and not until and time.monotonic() - last > self.quiet_gap:
                 break
         if not buf:
             self.log("<<< (no bytes received - check port number, baud, cable)")
@@ -398,11 +405,13 @@ class App(tk.Tk):
         self.busy = False
         self.cert_pem = ""
         self.bar_lines = []
+        self.conn = None          # persistent bar connection (port stays open)
         self._apply_dark_theme()
         self._build()
         self.refresh_ports()
         self.on_env_change()
         self.after(100, self._drain_queue)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ---------- theme ----------
     def _apply_dark_theme(self):
@@ -507,6 +516,8 @@ class App(tk.Tk):
         self.simple_io = tk.BooleanVar(value=False)
         ttk.Checkbutton(d, text="RDP port (simple I/O)", variable=self.simple_io).grid(
             row=4, column=0, columnspan=2, sticky="w", **pad)
+        self.conn_btn = self._btn(d, "Connect", BLUE, self.do_connect_toggle)
+        self.conn_btn.grid(row=2, column=2, **pad)
         self.port_cb.bind("<<ComboboxSelected>>", lambda e: self.on_port_change())
 
         self.unlock_on = tk.BooleanVar(value=False)
@@ -597,6 +608,10 @@ class App(tk.Tk):
                     self.load_btn.config(state="normal" if val else "disabled")
                 elif kind == "call":
                     val()
+                elif kind == "conn":
+                    self.conn_btn.config(text="Disconnect" if val else "Connect",
+                                         bg=GREEN if val else BLUE,
+                                         activebackground=GREEN if val else BLUE)
         except queue.Empty:
             pass
         self.after(100, self._drain_queue)
@@ -615,6 +630,8 @@ class App(tk.Tk):
             except Exception as e:
                 self.log(f"ERROR: {e}")
                 msg = str(e)
+                if isinstance(e, (OSError, serial.SerialException)):
+                    self._drop_conn()
                 if "FileNotFound" in msg or "Access is denied" in msg or "WinError 5" in msg:
                     self.log("Hint: port is busy (close it in the other terminal) or no longer present")
                 if "GetOverlappedResult" in msg:
@@ -675,6 +692,63 @@ class App(tk.Tk):
             raise RuntimeError("Enter valid VSN (e.g. S001013F)")
         return v
 
+    # ---------- bar connection (kept open: every port open may reboot the bar) ----------
+    def bar_params(self) -> dict:
+        """Main thread: read port settings from Tk variables."""
+        return {"port": self.port(), "sio": self.simple_io.get(),
+                "unlock": self.unlock_var.get().strip() if self.unlock_on.get() else ""}
+
+    def _get_bar(self, bp: dict) -> Bar:
+        """Worker thread: reuse the open connection or open + settle + unlock."""
+        c = self.conn
+        if not (c and c.port == bp["port"] and c.simple_io == bp["sio"]):
+            self._drop_conn()
+            c = Bar(bp["port"], self.log, bp["sio"])
+            self.conn = c
+            self.q.put(("conn", True))
+            if bp["sio"]:
+                self.log("Waiting for bar output to settle (RDP delivers data late)...")
+                c.settle(first_wait=12.0, quiet=3.0)
+            else:
+                c.settle(first_wait=1.5, quiet=1.0)
+        if bp["unlock"] and not c.unlocked:
+            c.cmd(f"debug_on_ram={bp['unlock']}", show="debug_on_ram=****",
+                  timeout=self._t(c, 5))
+            c.unlocked = True
+        return c
+
+    @staticmethod
+    def _t(bar: Bar, base: float) -> float:
+        """Longer timeouts on RDP-redirected ports."""
+        return base * 3 if bar.simple_io else base
+
+    def _drop_conn(self):
+        c, self.conn = self.conn, None
+        if c:
+            c.close()
+            self.log(f"Port {c.port} closed")
+        self.q.put(("conn", False))
+
+    def do_connect_toggle(self):
+        if self.conn:
+            if self.busy:
+                return
+            self._drop_conn()
+            return
+        try:
+            bp = self.bar_params()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, str(e))
+            return
+        self.run_bg("Connect", lambda: self._get_bar(bp))
+
+    def on_close(self):
+        try:
+            if self.conn:
+                self.conn.close()
+        finally:
+            self.destroy()
+
     # ---------- actions ----------
     def do_test(self):
         try:
@@ -689,38 +763,31 @@ class App(tk.Tk):
         self.run_bg("Test", job)
 
     def do_read_vsn(self):
-        sio = self.simple_io.get()
         try:
-            port = self.port()
+            bp = self.bar_params()
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e))
             return
 
         def job():
-            bar = Bar(port, self.log, sio)
-            try:
-                m = VSN_RE.search(bar.cmd("get_vsn"))
-                if not m:
-                    raise RuntimeError("VSN not found in bar answer")
-                self.q.put(("vsn", m.group(1)))
-                self.log(f"VSN = {m.group(1)}")
-            finally:
-                bar.close()
+            bar = self._get_bar(bp)
+            m = VSN_RE.search(bar.cmd("get_vsn", until=OK_MARKER, timeout=self._t(bar, 8)))
+            if not m:
+                raise RuntimeError("VSN not found in bar answer - console locked? "
+                                   "Tick 'Unlock port', enter code, Disconnect and retry")
+            self.q.put(("vsn", m.group(1)))
+            self.log(f"VSN = {m.group(1)}")
         self.run_bg("Read VSN", job)
 
-    def _read_csr(self, port, vsn, legacy, unlock, sio=False) -> str:
+    def _read_csr(self, bp: dict, vsn: str, legacy: bool) -> str:
         """Worker thread: talk to the bar and return clean CSR PEM."""
-        bar = Bar(port, self.log, sio)
-        try:
-            if unlock:
-                bar.cmd(f"debug_on_ram={unlock}", show="debug_on_ram=****")
-            if legacy:
-                self.log("Legacy: generating keys in slots 0..3")
-                for slot in range(4):
-                    bar.cmd(f"{slot} generatekey")
-            resp = bar.cmd(f"generatecsr {vsn} 0", until="END NEW CERTIFICATE REQUEST", timeout=20)
-        finally:
-            bar.close()
+        bar = self._get_bar(bp)
+        if legacy:
+            self.log("Legacy: generating keys in slots 0..3")
+            for slot in range(4):
+                bar.cmd(f"{slot} generatekey", until=OK_MARKER, timeout=self._t(bar, 10))
+        resp = bar.cmd(f"generatecsr {vsn} 0", until="END NEW CERTIFICATE REQUEST",
+                       timeout=self._t(bar, 20))
         m = CSR_RE.search(resp)
         if not m:
             raise RuntimeError("CSR not found in bar output")
@@ -728,16 +795,14 @@ class App(tk.Tk):
 
     def do_csr_only(self):
         try:
-            vsn, port = self.vsn(), self.port()
+            vsn, bp = self.vsn(), self.bar_params()
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e))
             return
         legacy = self.family_var.get() == "legacy"
-        unlock = self.unlock_var.get().strip() if self.unlock_on.get() else ""
-        sio = self.simple_io.get()
 
         def job():
-            csr = self._read_csr(port, vsn, legacy, unlock, sio)
+            csr = self._read_csr(bp, vsn, legacy)
             save(OUT_DIR / f"{vsn}.csr", csr, self.log)
 
             def to_clip():
@@ -751,7 +816,8 @@ class App(tk.Tk):
 
     def do_load_file(self):
         try:
-            vsn, port = self.vsn(), self.port()
+            vsn = self.vsn()
+            self.port()
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e))
             return
@@ -777,7 +843,7 @@ class App(tk.Tk):
         try:
             vsn = self.vsn()
             offline = self.offline_var.get()
-            port = None if offline else self.port()
+            bp = None if offline else self.bar_params()
             p = self.auth_params()
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e))
@@ -791,8 +857,6 @@ class App(tk.Tk):
         if not messagebox.askyesno(APP_NAME, f"Start for {vsn}?\n\n"
                                    "Make sure the bar is DISCONNECTED from the cloud."):
             return
-        unlock = self.unlock_var.get().strip() if self.unlock_on.get() else ""
-        sio = self.simple_io.get()
         self.q.put(("load_enable", False))
 
         def job():
@@ -803,7 +867,7 @@ class App(tk.Tk):
                     raise RuntimeError("Pasted text is not a CSR")
                 csr = normalize_pem(m.group(0))
             else:
-                csr = self._read_csr(port, vsn, legacy, unlock, sio)
+                csr = self._read_csr(bp, vsn, legacy)
             save(OUT_DIR / f"{vsn}.csr", csr, self.log)
 
             cert = api.sign_csr(vsn, csr)
@@ -820,24 +884,21 @@ class App(tk.Tk):
         if not self.bar_lines:
             return
         try:
-            port = self.port()
+            bp = self.bar_params()
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e))
             return
-        if not messagebox.askyesno(APP_NAME, f"Write certificate to bar on {port}?\n\n"
+        if not messagebox.askyesno(APP_NAME, f"Write certificate to bar on {bp['port']}?\n\n"
                                    f"First line: {self.bar_lines[0]}"):
             return
         lines = list(self.bar_lines)
-        sio = self.simple_io.get()
 
         def job():
-            bar = Bar(port, self.log, sio)
-            try:
-                resp = bar.send_lines(lines, until=OK_MARKER)
-            finally:
-                bar.close()
+            bar = self._get_bar(bp)
+            resp = bar.send_lines(lines, until=OK_MARKER, timeout=self._t(bar, 15))
+            # Bar prints unsolicited logs ("ERRORS: SET ERROR 39") - match only command failures
             bad = [ln for ln in resp.splitlines()
-                   if re.search(r"bad command|error|fail", ln, re.IGNORECASE)]
+                   if re.search(r"bad command|command fail|cmd.*fail|invalid", ln, re.IGNORECASE)]
             if bad:
                 raise RuntimeError(f"Bar reported a problem: {bad[0].strip()}")
             if OK_MARKER in resp:
