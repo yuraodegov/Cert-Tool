@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 # ============================================================
 # CONFIG
@@ -157,12 +157,17 @@ class Api:
         self.log(f"Login OK, token {redact(token)}")
 
     def test(self) -> bool:
-        url = self.env["api_base"] + "/"
+        # Probe the API path, not "/": Cloudflare WAF blocks the site root for
+        # non-browser clients but lets /techapp/api through
+        url = self.env["api_base"] + "/techapp/api/v1/"
         try:
             r = self.session.get(url, timeout=HTTP_TIMEOUT)
         except requests.RequestException as e:
-            self.log(f"Host NOT reachable: {e.__class__.__name__}")
-            self.log("Hint: DEV is a private endpoint - run from VM / VPN / work network")
+            self.log(f"Host NOT reachable: {e.__class__.__name__}: {str(e)[:200]}")
+            if "NameResolution" in str(e) or "getaddrinfo" in str(e):
+                self.log("Hint: name not in this PC's DNS (split DNS) - try from another PC")
+            elif self.env["auth"] == "login":
+                self.log("Hint: DEV is a private endpoint - run from VM / VPN")
             return False
         self.log(f"GET {url} -> HTTP {r.status_code}, Server: {r.headers.get('Server', '?')}")
         body = r.text.lower()
@@ -335,12 +340,16 @@ class Bar:
         self.log(f">>> {show or command}   ({n} bytes written)")
         return self._read(until, timeout)
 
-    def send_lines(self, lines: list, until: str, timeout: float = 15.0) -> str:
+    def send_block(self, lines: list, until: str, timeout: float = 15.0) -> str:
+        """Send a multi-line command as ONE command: lines joined with LF,
+        single CR at the end. CR terminates a command on the bar, so sending
+        CR after every line makes it run "set_crtver 0" alone -> CMD EXECUTE ERROR."""
+        data = ("\n".join(lines)).encode("ascii") + EOL
         self.ser.reset_input_buffer()
-        for ln in lines:
-            self.ser.write(ln.encode("ascii") + EOL)
+        for i in range(0, len(data), 64):      # small chunks - avoid UART overflow
+            self.ser.write(data[i:i + 64])
             time.sleep(LINE_DELAY)
-        self.log(f">>> ({len(lines)} lines sent)")
+        self.log(f">>> {lines[0]} + {len(lines) - 1} PEM lines ({len(data)} bytes, LF-joined, CR at end)")
         return self._read(until, timeout)
 
     def _read(self, until, timeout) -> str:
@@ -895,10 +904,11 @@ class App(tk.Tk):
 
         def job():
             bar = self._get_bar(bp)
-            resp = bar.send_lines(lines, until=OK_MARKER, timeout=self._t(bar, 15))
+            resp = bar.send_block(lines, until=OK_MARKER, timeout=self._t(bar, 15))
             # Bar prints unsolicited logs ("ERRORS: SET ERROR 39") - match only command failures
             bad = [ln for ln in resp.splitlines()
-                   if re.search(r"bad command|command fail|cmd.*fail|invalid", ln, re.IGNORECASE)]
+                   if re.search(r"CMD EXECUTE ERROR|bad command|command fail|invalid",
+                                ln, re.IGNORECASE)]
             if bad:
                 raise RuntimeError(f"Bar reported a problem: {bad[0].strip()}")
             if OK_MARKER in resp:
