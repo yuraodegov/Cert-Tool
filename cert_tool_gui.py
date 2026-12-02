@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 
 # ============================================================
 # CONFIG
@@ -62,6 +62,9 @@ LINE_DELAY = 0.05
 HTTP_TIMEOUT = 30
 OUT_DIR = Path.home() / "Documents" / "CertTool"
 OK_MARKER = "CMD EXECUTE OK"
+KEY_WARNING = ("generatecsr creates a NEW private key on the bar.\n"
+               "Any certificate signed before this becomes INVALID for this bar.\n\n"
+               "Continue?")
 
 CSR_RE = re.compile(r"-----BEGIN [A-Z ]*CERTIFICATE REQUEST-----.*?"
                     r"-----END [A-Z ]*CERTIFICATE REQUEST-----", re.DOTALL)
@@ -175,8 +178,9 @@ class Api:
             self.log("WARNING: answer looks like Azure AI Search - wrong host/routing")
             return False
         if "cloudflare" in body and r.status_code == 403:
-            self.log("WARNING: blocked by Cloudflare WAF")
-            return False
+            self.log("Host reachable (Cloudflare answers). GET probe is blocked by WAF - "
+                     "this is normal, POST signCSR still goes through")
+            return True
         self.log("Host reachable")
         return True
 
@@ -346,9 +350,9 @@ class Bar:
         CR after every line makes it run "set_crtver 0" alone -> CMD EXECUTE ERROR."""
         data = ("\n".join(lines)).encode("ascii") + EOL
         self.ser.reset_input_buffer()
-        for i in range(0, len(data), 64):      # small chunks - avoid UART overflow
-            self.ser.write(data[i:i + 64])
-            time.sleep(LINE_DELAY)
+        # One write, like a terminal "send file": the whole block arrives
+        # back-to-back at line speed (~80 ms for 1 KB at 115200)
+        self.ser.write(data)
         self.log(f">>> {lines[0]} + {len(lines) - 1} PEM lines ({len(data)} bytes, LF-joined, CR at end)")
         return self._read(until, timeout)
 
@@ -809,6 +813,8 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, str(e))
             return
         legacy = self.family_var.get() == "legacy"
+        if not messagebox.askyesno(APP_NAME, KEY_WARNING):
+            return
 
         def job():
             csr = self._read_csr(bp, vsn, legacy)
@@ -840,6 +846,15 @@ class App(tk.Tk):
         if not m:
             messagebox.showerror(APP_NAME, "No certificate found in the file")
             return
+        csr_file = OUT_DIR / f"{vsn}.csr"
+        if csr_file.exists() and csr_file.stat().st_mtime > Path(path).stat().st_mtime + 1:
+            if not messagebox.askyesno(
+                    APP_NAME,
+                    f"WARNING: {csr_file.name} is NEWER than this certificate.\n\n"
+                    "The bar generated a new key after this certificate was signed, "
+                    "so it will NOT match and the bar will answer CMD EXECUTE ERROR.\n\n"
+                    "Correct way: START (new CSR + sign) -> LOAD PEM TO BAR.\n\nLoad anyway?"):
+                return
         if vsn not in Path(path).name.upper() and not messagebox.askyesno(
                 APP_NAME, f"File name does not contain VSN {vsn}.\nLoad anyway?"):
             return
@@ -863,8 +878,10 @@ class App(tk.Tk):
             if not csr_pasted:
                 return
         legacy = self.family_var.get() == "legacy"
-        if not messagebox.askyesno(APP_NAME, f"Start for {vsn}?\n\n"
-                                   "Make sure the bar is DISCONNECTED from the cloud."):
+        msg = f"Start for {vsn}?\n\nMake sure the bar is DISCONNECTED from the cloud."
+        if not offline:
+            msg += "\n\n" + KEY_WARNING
+        if not messagebox.askyesno(APP_NAME, msg):
             return
         self.q.put(("load_enable", False))
 
