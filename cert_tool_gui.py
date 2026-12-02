@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7.0"
 
 # ============================================================
 # CONFIG
@@ -128,6 +128,37 @@ def extract_cert_from_response(body: str) -> str:
     if "-----BEGIN CERTIFICATE-----" not in pem:
         raise RuntimeError(f"Decoded response is not a certificate:\n{pem[:200]}")
     return normalize_pem(pem)
+
+
+def public_key_id(pem: str) -> str:
+    """SHA-256 of the DER public key of a certificate or CSR ('' if cannot parse)."""
+    try:
+        import hashlib
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+    except ImportError:
+        return ""
+    data = pem.replace("NEW CERTIFICATE REQUEST", "CERTIFICATE REQUEST").encode("ascii")
+    try:
+        obj = (x509.load_pem_x509_csr(data) if b"REQUEST" in data
+               else x509.load_pem_x509_certificate(data))
+        der = obj.public_key().public_bytes(serialization.Encoding.DER,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo)
+        return hashlib.sha256(der).hexdigest()
+    except Exception:
+        return ""
+
+
+def check_cert_matches_csr(cert_pem: str, csr_pem: str) -> bool:
+    """True if the certificate was issued for this CSR's key. Raises if they differ."""
+    a, b = public_key_id(cert_pem), public_key_id(csr_pem)
+    if not a or not b:
+        return False  # cannot check (library missing / parse error)
+    if a != b:
+        raise RuntimeError("Certificate does NOT match the bar's current key "
+                           "(the bar generated a new key after this certificate was signed). "
+                           "Run START again - it makes a fresh CSR, signs and loads it.")
+    return True
 
 
 def build_bar_lines(vsn: str, cert_pem: str, legacy: bool) -> list:
@@ -417,7 +448,7 @@ class App(tk.Tk):
         self.q = queue.Queue()
         self.busy = False
         self.cert_pem = ""
-        self.bar_lines = []
+        self.pending = None       # (vsn, cert_pem, legacy) signed but maybe not loaded yet
         self.conn = None          # persistent bar connection (port stays open)
         self._apply_dark_theme()
         self._build()
@@ -533,9 +564,8 @@ class App(tk.Tk):
         self.conn_btn.grid(row=2, column=2, **pad)
         self.port_cb.bind("<<ComboboxSelected>>", lambda e: self.on_port_change())
 
-        self.unlock_on = tk.BooleanVar(value=False)
-        ttk.Checkbutton(d, text="Unlock port, code:", variable=self.unlock_on).grid(
-            row=3, column=0, sticky="w", **pad)
+        # Unlock code: if filled, debug_on_ram=<code> is sent right after connecting
+        ttk.Label(d, text="Unlock code").grid(row=3, column=0, sticky="w", **pad)
         self.unlock_var = tk.StringVar(value=os.environ.get("BAR_DEBUG_UNLOCK", ""))
         ttk.Entry(d, textvariable=self.unlock_var, show="*", width=16).grid(
             row=3, column=1, sticky="w", **pad)
@@ -543,9 +573,9 @@ class App(tk.Tk):
         # Actions - on top so they are never cut off at 150% scaling
         a = ttk.Frame(self)
         a.pack(fill="x", padx=8)
-        self.start_btn = self._btn(a, "START  (CSR -> sign -> PEM)", GREEN, self.do_start)
+        self.start_btn = self._btn(a, "START  (CSR -> sign -> load)", GREEN, self.do_start)
         self.start_btn.pack(side="left", padx=4, pady=4)
-        self.load_btn = self._btn(a, "LOAD PEM TO BAR", GREEN, self.do_load)
+        self.load_btn = self._btn(a, "RETRY LOAD", GREEN, self.do_load)
         self.load_btn.pack(side="left", padx=4)
         self.load_btn.config(state="disabled")
         self.offline_var = tk.BooleanVar(value=False)
@@ -709,7 +739,7 @@ class App(tk.Tk):
     def bar_params(self) -> dict:
         """Main thread: read port settings from Tk variables."""
         return {"port": self.port(), "sio": self.simple_io.get(),
-                "unlock": self.unlock_var.get().strip() if self.unlock_on.get() else ""}
+                "unlock": self.unlock_var.get().strip()}
 
     def _get_bar(self, bp: dict) -> Bar:
         """Worker thread: reuse the open connection or open + settle + unlock."""
@@ -787,7 +817,7 @@ class App(tk.Tk):
             m = VSN_RE.search(bar.cmd("get_vsn", until=OK_MARKER, timeout=self._t(bar, 8)))
             if not m:
                 raise RuntimeError("VSN not found in bar answer - console locked? "
-                                   "Tick 'Unlock port', enter code, Disconnect and retry")
+                                   "Enter Unlock code, Disconnect and retry")
             self.q.put(("vsn", m.group(1)))
             self.log(f"VSN = {m.group(1)}")
         self.run_bg("Read VSN", job)
@@ -838,6 +868,7 @@ class App(tk.Tk):
             return
         path = filedialog.askopenfilename(
             title="Select signed certificate", initialdir=str(OUT_DIR) if OUT_DIR.exists() else None,
+            initialfile=f"{vsn}.pem",
             filetypes=[("Certificate", "*.pem *.crt *.txt"), ("All files", "*.*")])
         if not path:
             return
@@ -846,21 +877,23 @@ class App(tk.Tk):
         if not m:
             messagebox.showerror(APP_NAME, "No certificate found in the file")
             return
+        cert = normalize_pem(m.group(0))
         csr_file = OUT_DIR / f"{vsn}.csr"
-        if csr_file.exists() and csr_file.stat().st_mtime > Path(path).stat().st_mtime + 1:
-            if not messagebox.askyesno(
-                    APP_NAME,
-                    f"WARNING: {csr_file.name} is NEWER than this certificate.\n\n"
-                    "The bar generated a new key after this certificate was signed, "
-                    "so it will NOT match and the bar will answer CMD EXECUTE ERROR.\n\n"
-                    "Correct way: START (new CSR + sign) -> LOAD PEM TO BAR.\n\nLoad anyway?"):
+        if csr_file.exists():
+            try:
+                check_cert_matches_csr(cert, csr_file.read_text(encoding="ascii"))
+            except RuntimeError as e:
+                messagebox.showerror(APP_NAME, f"{Path(path).name}:\n\n{e}")
                 return
+        elif not messagebox.askyesno(
+                APP_NAME, f"No {csr_file.name} on this PC - cannot verify that this certificate "
+                          "matches the bar's key.\n\nLoad anyway?"):
+            return
         if vsn not in Path(path).name.upper() and not messagebox.askyesno(
                 APP_NAME, f"File name does not contain VSN {vsn}.\nLoad anyway?"):
             return
-        self.bar_lines = build_bar_lines(vsn, normalize_pem(m.group(0)),
-                                         self.family_var.get() == "legacy")
-        self.q.put(("pem", normalize_pem(m.group(0))))
+        self.pending = (vsn, cert, self.family_var.get() == "legacy")
+        self.q.put(("pem", cert))
         self.do_load()
 
     def do_start(self):
@@ -899,42 +932,60 @@ class App(tk.Tk):
             cert = api.sign_csr(vsn, csr)
             save(OUT_DIR / f"{vsn}.pem", cert, self.log)
             self.q.put(("pem", cert))
-
-            self.bar_lines = build_bar_lines(vsn, cert, legacy)
-            save(OUT_DIR / f"{vsn}_bar.txt", "\n".join(self.bar_lines) + "\n", self.log)
-            self.log("Certificate ready. Press LOAD PEM TO BAR.")
+            if check_cert_matches_csr(cert, csr):
+                self.log("Certificate public key matches the bar's CSR - OK")
+            self.pending = (vsn, cert, legacy)
             self.q.put(("load_enable", True))
+            if offline:
+                self.log("Offline mode: certificate ready. Connect the bar and press RETRY LOAD "
+                         "(or LOAD PEM FILE TO BAR on the PC with the bar).")
+                return
+            self.log("Loading certificate into the bar...")
+            self._load_cert(self._get_bar(bp), vsn, cert, legacy)
         self.run_bg("START", job)
 
+    def _load_cert(self, bar: Bar, vsn: str, cert: str, legacy_first: bool) -> None:
+        """Worker thread: write cert to slot 0. Tries both documented command forms:
+        'set_crtver 0' (HMI2/HMI3/Shabbat) and 'set_crtver 0 <VSN>' (Premium 1/Entry)."""
+        order = [legacy_first, not legacy_first]
+        tried = []
+        for legacy in order:
+            lines = build_bar_lines(vsn, cert, legacy)
+            resp = bar.send_block(lines, until=OK_MARKER, timeout=self._t(bar, 15))
+            if OK_MARKER in resp and "CMD EXECUTE ERROR" not in resp:
+                save(OUT_DIR / f"{vsn}_bar.txt", "\n".join(lines) + "\n", self.log)
+                self.log(f"SUCCESS: '{lines[0]}' -> {OK_MARKER}")
+                self.q.put(("call", lambda: messagebox.showinfo(
+                    APP_NAME, f"Certificate loaded into {vsn}: CMD EXECUTE OK\n\n"
+                              f"Command form that worked: {lines[0]}\n\n"
+                              "Next: cloud registration per the cloud doc.")))
+                return
+            tried.append(lines[0])
+            self.log(f"'{lines[0]}' rejected - trying the other documented form...")
+        hint = ("" if bar.unlocked else
+                " Enter the Unlock code (debug_on_ram), Disconnect, and press RETRY LOAD.")
+        raise RuntimeError(f"Bar rejected the certificate with both forms {tried}.{hint}"
+                           " If it still fails after unlock, the bar firmware refuses this"
+                           " certificate - ask the firmware team.")
+
     def do_load(self):
-        if not self.bar_lines:
+        if not self.pending:
+            messagebox.showinfo(APP_NAME, "No signed certificate yet - press START")
             return
         try:
             bp = self.bar_params()
         except Exception as e:
             messagebox.showerror(APP_NAME, str(e))
             return
-        if not messagebox.askyesno(APP_NAME, f"Write certificate to bar on {bp['port']}?\n\n"
-                                   f"First line: {self.bar_lines[0]}"):
+        vsn, cert, legacy = self.pending
+        if not messagebox.askyesno(APP_NAME, f"Write certificate for {vsn} to bar on {bp['port']}?"):
             return
-        lines = list(self.bar_lines)
 
         def job():
-            bar = self._get_bar(bp)
-            resp = bar.send_block(lines, until=OK_MARKER, timeout=self._t(bar, 15))
-            # Bar prints unsolicited logs ("ERRORS: SET ERROR 39") - match only command failures
-            bad = [ln for ln in resp.splitlines()
-                   if re.search(r"CMD EXECUTE ERROR|bad command|command fail|invalid",
-                                ln, re.IGNORECASE)]
-            if bad:
-                raise RuntimeError(f"Bar reported a problem: {bad[0].strip()}")
-            if OK_MARKER in resp:
-                self.log(f"SUCCESS: {OK_MARKER}")
-                self.q.put(("call", lambda: messagebox.showinfo(
-                    APP_NAME, "Certificate loaded: CMD EXECUTE OK\n\n"
-                              "Next: cloud registration per the cloud doc.")))
-            else:
-                raise RuntimeError(f"No '{OK_MARKER}' - bar file kept in {OUT_DIR}")
+            csr_file = OUT_DIR / f"{vsn}.csr"
+            if csr_file.exists():
+                check_cert_matches_csr(cert, csr_file.read_text(encoding="ascii"))
+            self._load_cert(self._get_bar(bp), vsn, cert, legacy)
         self.run_bg("Load", job)
 
     def open_folder(self):
