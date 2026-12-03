@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 # ============================================================
 # CONFIG
@@ -55,7 +55,18 @@ ENVIRONMENTS = {
 SIGN_PATH = "/techapp/api/v1/device/{vsn}/signCSR"
 
 BAUD = 115200
-EOL = b"\r"              # device expects CR, not CRLF (CRLF -> "Bad command")
+EOL = b"\r"              # single commands: CR works on both HMI and HC
+
+# Line endings for the multi-line set_crtver block: (between lines, after last line).
+# HMI console expects CRLF (WB Device Terminal uses "\r\n" for HMI, "\r" for HC).
+EOL_MODES = {
+    "CRLF": ("\r\n", "\r\n"),
+    "LF+CR": ("\n", "\r"),
+    "CR": ("\r", "\r"),
+}
+EOL_ORDER = ["CRLF", "LF+CR", "CR"]
+ERR_MARKER = "CMD EXECUTE ERROR"
+SETTINGS_FILE = "settings.json"
 CMD_TIMEOUT = 10.0
 QUIET_GAP = 0.8
 LINE_DELAY = 0.05
@@ -159,6 +170,23 @@ def check_cert_matches_csr(cert_pem: str, csr_pem: str) -> bool:
                            "(the bar generated a new key after this certificate was signed). "
                            "Run START again - it makes a fresh CSR, signs and loads it.")
     return True
+
+
+def load_settings() -> dict:
+    try:
+        return json.loads((OUT_DIR / SETTINGS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    try:
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        cur = load_settings()
+        cur.update(data)
+        (OUT_DIR / SETTINGS_FILE).write_text(json.dumps(cur, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def build_bar_lines(vsn: str, cert_pem: str, legacy: bool) -> list:
@@ -375,16 +403,15 @@ class Bar:
         self.log(f">>> {show or command}   ({n} bytes written)")
         return self._read(until, timeout)
 
-    def send_block(self, lines: list, until: str, timeout: float = 15.0) -> str:
-        """Send a multi-line command as ONE command: lines joined with LF,
-        single CR at the end. CR terminates a command on the bar, so sending
-        CR after every line makes it run "set_crtver 0" alone -> CMD EXECUTE ERROR."""
-        data = ("\n".join(lines)).encode("ascii") + EOL
+    def send_block(self, lines: list, eol_mode: str, until, timeout: float = 15.0) -> str:
+        """Send command + PEM lines in one write (like a terminal "send file")
+        with the given line-ending mode from EOL_MODES."""
+        sep, end = EOL_MODES[eol_mode]
+        data = sep.join(lines).encode("ascii") + end.encode("ascii")
         self.ser.reset_input_buffer()
-        # One write, like a terminal "send file": the whole block arrives
-        # back-to-back at line speed (~80 ms for 1 KB at 115200)
         self.ser.write(data)
-        self.log(f">>> {lines[0]} + {len(lines) - 1} PEM lines ({len(data)} bytes, LF-joined, CR at end)")
+        self.log(f">>> {lines[0]} + {len(lines) - 1} PEM lines "
+                 f"({len(data)} bytes, line endings: {eol_mode})")
         return self._read(until, timeout)
 
     def _read(self, until, timeout) -> str:
@@ -395,7 +422,8 @@ class Bar:
             if chunk:
                 buf += chunk
                 last = time.monotonic()
-                if until and until in buf.decode("ascii", errors="replace"):
+                if until and any(u in buf.decode("ascii", errors="replace")
+                                 for u in ((until,) if isinstance(until, str) else until)):
                     time.sleep(0.2)
                     buf += self.ser.read(4096)
                     break
@@ -945,28 +973,39 @@ class App(tk.Tk):
         self.run_bg("START", job)
 
     def _load_cert(self, bar: Bar, vsn: str, cert: str, legacy_first: bool) -> None:
-        """Worker thread: write cert to slot 0. Tries both documented command forms:
-        'set_crtver 0' (HMI2/HMI3/Shabbat) and 'set_crtver 0 <VSN>' (Premium 1/Entry)."""
-        order = [legacy_first, not legacy_first]
+        """Worker thread: write cert to slot 0.
+        Tries line endings (CRLF first - HMI console) x both documented command
+        forms ('set_crtver 0' and 'set_crtver 0 <VSN>'). The combination that
+        works is saved and tried first next time."""
+        st = load_settings()
+        eols = list(EOL_ORDER)
+        if st.get("eol") in eols:
+            eols.remove(st["eol"])
+            eols.insert(0, st["eol"])
+        forms = [legacy_first, not legacy_first]
+        if st.get("form") in ("plain", "vsn"):
+            forms = [st["form"] == "vsn", st["form"] != "vsn"]
         tried = []
-        for legacy in order:
-            lines = build_bar_lines(vsn, cert, legacy)
-            resp = bar.send_block(lines, until=OK_MARKER, timeout=self._t(bar, 15))
-            if OK_MARKER in resp and "CMD EXECUTE ERROR" not in resp:
-                save(OUT_DIR / f"{vsn}_bar.txt", "\n".join(lines) + "\n", self.log)
-                self.log(f"SUCCESS: '{lines[0]}' -> {OK_MARKER}")
-                self.q.put(("call", lambda: messagebox.showinfo(
-                    APP_NAME, f"Certificate loaded into {vsn}: CMD EXECUTE OK\n\n"
-                              f"Command form that worked: {lines[0]}\n\n"
-                              "Next: cloud registration per the cloud doc.")))
-                return
-            tried.append(lines[0])
-            self.log(f"'{lines[0]}' rejected - trying the other documented form...")
-        hint = ("" if bar.unlocked else
-                " Enter the Unlock code (debug_on_ram), Disconnect, and press RETRY LOAD.")
-        raise RuntimeError(f"Bar rejected the certificate with both forms {tried}.{hint}"
-                           " If it still fails after unlock, the bar firmware refuses this"
-                           " certificate - ask the firmware team.")
+        for eol in eols:
+            for legacy in forms:
+                lines = build_bar_lines(vsn, cert, legacy)
+                resp = bar.send_block(lines, eol, until=(OK_MARKER, ERR_MARKER),
+                                      timeout=self._t(bar, 10))
+                if OK_MARKER in resp and ERR_MARKER not in resp:
+                    save(OUT_DIR / f"{vsn}_bar.txt",
+                         EOL_MODES[eol][0].join(lines) + EOL_MODES[eol][1], self.log)
+                    save_settings({"eol": eol, "form": "vsn" if legacy else "plain"})
+                    self.log(f"SUCCESS: '{lines[0]}' with {eol} line endings -> {OK_MARKER}")
+                    self.q.put(("call", lambda: messagebox.showinfo(
+                        APP_NAME, f"Certificate loaded into {vsn}: CMD EXECUTE OK\n\n"
+                                  f"Command: {lines[0]}   Line endings: {eol}\n\n"
+                                  "Next: cloud registration per the cloud doc.")))
+                    return
+                tried.append(f"{lines[0]} [{eol}]")
+                self.log(f"Rejected: '{lines[0]}' [{eol}] - trying next variant...")
+                bar._read(None, 1.5)   # let leftover output drain before the next try
+        raise RuntimeError("Bar rejected the certificate in every variant: " + "; ".join(tried)
+                           + ". Send the exact file/terminal settings that worked to compare.")
 
     def do_load(self):
         if not self.pending:
