@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 
 # ============================================================
 # CONFIG
@@ -60,11 +60,14 @@ EOL = b"\r"              # single commands: CR works on both HMI and HC
 # Line endings for the multi-line set_crtver block: (between lines, after last line).
 # HMI console expects CRLF (WB Device Terminal uses "\r\n" for HMI, "\r" for HC).
 EOL_MODES = {
+    # Exact copy of a known-good file sent with Br@y "Send File" (raw bytes):
+    # CRLF between lines, NOTHING after "-----END CERTIFICATE-----"
+    "CRLF-noend": ("\r\n", ""),
     "CRLF": ("\r\n", "\r\n"),
     "LF+CR": ("\n", "\r"),
     "CR": ("\r", "\r"),
 }
-EOL_ORDER = ["CRLF", "LF+CR", "CR"]
+EOL_ORDER = ["CRLF-noend", "CRLF", "LF+CR", "CR"]
 ERR_MARKER = "CMD EXECUTE ERROR"
 SETTINGS_FILE = "settings.json"
 CMD_TIMEOUT = 10.0
