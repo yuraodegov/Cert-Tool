@@ -23,6 +23,9 @@ jobs:
         run: >
           python -m PyInstaller --noconfirm --clean --onedir --noconsole
           --name CertTool --hidden-import serial.tools.list_ports
+          --icon cert_tool.ico
+          --add-data "cert_tool.ico;."
+          --add-data "cert_tool.png;."
           cert_tool_gui.py
 
       - name: Zip

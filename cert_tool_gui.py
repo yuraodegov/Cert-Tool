@@ -38,7 +38,7 @@ import serial.tools.list_ports
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 APP_NAME = "Water Bar Cert Tool"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.9.0"
 
 # ============================================================
 # CONFIG
@@ -190,6 +190,56 @@ def save_settings(data: dict) -> None:
         (OUT_DIR / SETTINGS_FILE).write_text(json.dumps(cur, indent=2), encoding="utf-8")
     except OSError:
         pass
+
+
+def _dpapi(data: bytes, protect: bool) -> bytes:
+    """Windows DPAPI: encrypt/decrypt for the current Windows user only."""
+    import ctypes
+    from ctypes import wintypes as W
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", W.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(data, len(data))
+    src, dst = BLOB(len(data), buf), BLOB()
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    # (pDataIn, description, entropy, reserved, prompt, flags, pDataOut) - same for both
+    if not fn(ctypes.byref(src), None, None, None, None, 0, ctypes.byref(dst)):
+        raise OSError("DPAPI call failed")
+    try:
+        return ctypes.string_at(dst.pbData, dst.cbData)
+    finally:
+        kernel32.LocalFree(dst.pbData)
+
+
+def store_api_key(key: str) -> bool:
+    """Save the API key encrypted with DPAPI. Windows only - never stored in plain text."""
+    if sys.platform != "win32" or not key:
+        return False
+    blob = _dpapi(key.encode("utf-8"), protect=True)
+    save_settings({"api_key_dpapi": base64.b64encode(blob).decode("ascii")})
+    return True
+
+
+def load_api_key() -> str:
+    b64 = load_settings().get("api_key_dpapi", "")
+    if not b64 or sys.platform != "win32":
+        return ""
+    try:
+        return _dpapi(base64.b64decode(b64), protect=False).decode("utf-8")
+    except Exception:
+        return ""  # other Windows user / other PC - cannot decrypt
+
+
+def forget_api_key() -> None:
+    st = load_settings()
+    if "api_key_dpapi" in st:
+        st.pop("api_key_dpapi")
+        try:
+            (OUT_DIR / SETTINGS_FILE).write_text(json.dumps(st, indent=2), encoding="utf-8")
+        except OSError:
+            pass
 
 
 def build_bar_lines(vsn: str, cert_pem: str, legacy: bool) -> list:
@@ -461,6 +511,22 @@ def registry_com_ports() -> list:
     return names
 
 
+def resource_path(name: str) -> Path:
+    """File bundled next to the script, or inside the PyInstaller bundle."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / name
+
+
+def set_app_id() -> None:
+    """Own taskbar identity on Windows, so the taskbar shows our icon, not python.exe's."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("StraussWater.CertTool")
+        except Exception:
+            pass
+
+
 def save(path: Path, text: str, log) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="ascii", newline="\n")
@@ -474,6 +540,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"{APP_NAME} v{APP_VERSION}")
+        self._set_icon()
         self.minsize(960, 600)
         self.geometry("1040x660")
         self.q = queue.Queue()
@@ -487,6 +554,20 @@ class App(tk.Tk):
         self.on_env_change()
         self.after(100, self._drain_queue)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _set_icon(self):
+        """Window + taskbar icon; 'default' makes every dialog/Toplevel inherit it."""
+        try:
+            ico = resource_path("cert_tool.ico")
+            if sys.platform == "win32" and ico.exists():
+                self.iconbitmap(default=str(ico))
+            else:
+                png = resource_path("cert_tool.png")
+                if png.exists():
+                    self._icon_img = tk.PhotoImage(file=str(png)).subsample(8, 8)
+                    self.iconphoto(True, self._icon_img)
+        except Exception:
+            pass  # icon is cosmetic - never block the app
 
     # ---------- theme ----------
     def _apply_dark_theme(self):
@@ -550,7 +631,9 @@ class App(tk.Tk):
         env_cb.bind("<<ComboboxSelected>>", lambda e: self.on_env_change())
 
         self.key_lbl = ttk.Label(c, text="API key")
-        self.key_var = tk.StringVar(value=os.environ.get("STRAUSS_API_TOKEN", ""))
+        saved_key = load_api_key()
+        self.key_var = tk.StringVar(value=saved_key or os.environ.get("STRAUSS_API_TOKEN", ""))
+        self.remember_var = tk.BooleanVar(value=bool(saved_key))
         self.key_ent = ttk.Entry(c, textvariable=self.key_var, show="*", width=22)
         self.user_lbl = ttk.Label(c, text="User")
         self.user_var = tk.StringVar(value="op1")
@@ -561,6 +644,12 @@ class App(tk.Tk):
         self.show_var = tk.BooleanVar()
         ttk.Checkbutton(c, text="show", variable=self.show_var,
                         command=self.toggle_show).grid(row=1, column=2, **pad)
+        # Remember API key on this PC (DPAPI-encrypted, current Windows user only)
+        self.remember_cb = ttk.Checkbutton(c, text="remember", variable=self.remember_var,
+                                           command=self.on_remember_toggle)
+        self.remember_cb.grid(row=2, column=2, sticky="w", **pad)
+        if sys.platform != "win32":
+            self.remember_cb.state(["disabled"])
         self._btn(c, "Test sign-in", BLUE, self.do_test).grid(row=3, column=0, columnspan=3,
                                                                sticky="ew", **pad)
 
@@ -642,18 +731,33 @@ class App(tk.Tk):
                          activeforeground="white", disabledforeground=FG_DIM,
                          relief="flat", padx=10, pady=3, command=cmd)
 
+    def on_remember_toggle(self):
+        self._apply_remember()
+
+    def _apply_remember(self):
+        """Store or wipe the encrypted key according to the checkbox."""
+        try:
+            if self.remember_var.get() and self.key_var.get().strip():
+                if store_api_key(self.key_var.get().strip()):
+                    self.log("API key saved for this Windows user (encrypted, DPAPI)")
+            elif not self.remember_var.get():
+                forget_api_key()
+        except Exception as e:
+            self.log(f"Could not save API key: {e}")
+
     def toggle_show(self):
         ch = "" if self.show_var.get() else "*"
         self.key_ent.config(show=ch)
         self.pwd_ent.config(show=ch)
 
     def on_env_change(self):
-        for w in (self.key_lbl, self.key_ent, self.user_lbl, self.user_ent,
+        for w in (self.key_lbl, self.key_ent, self.remember_cb, self.user_lbl, self.user_ent,
                   self.pwd_lbl, self.pwd_ent):
             w.grid_remove()
         if ENVIRONMENTS[self.env_var.get()]["auth"] == "key":
             self.key_lbl.grid(row=1, column=0, sticky="w", padx=6, pady=3)
             self.key_ent.grid(row=1, column=1, sticky="w", padx=6, pady=3)
+            self.remember_cb.grid(row=2, column=2, sticky="w", padx=6, pady=3)
         else:
             self.user_lbl.grid(row=1, column=0, sticky="w", padx=6, pady=3)
             self.user_ent.grid(row=1, column=1, sticky="w", padx=6, pady=3)
@@ -817,6 +921,7 @@ class App(tk.Tk):
         self.run_bg("Connect", lambda: self._get_bar(bp))
 
     def on_close(self):
+        self._apply_remember()
         try:
             if self.conn:
                 self.conn.close()
@@ -1085,4 +1190,5 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    set_app_id()
     App().mainloop()
