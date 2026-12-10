@@ -18,20 +18,45 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
-      # Folder build (--onedir): Cortex XDR blocks onefile bootloader unpacking
-      - name: Build exe
+      # Main build: ONE portable exe - copy it anywhere and run
+      - name: Build single-file exe
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile --noconsole
+          --name CertTool --hidden-import serial.tools.list_ports
+          --icon cert_tool.ico
+          --add-data "cert_tool.ico;."
+          --add-data "cert_tool.png;."
+          --distpath dist_onefile
+          cert_tool_gui.py
+
+      # Fallback build: folder version, for PCs where antivirus blocks single-file exes
+      - name: Build folder exe
         run: >
           python -m PyInstaller --noconfirm --clean --onedir --noconsole
           --name CertTool --hidden-import serial.tools.list_ports
           --icon cert_tool.ico
           --add-data "cert_tool.ico;."
           --add-data "cert_tool.png;."
+          --distpath dist_folder
           cert_tool_gui.py
 
-      - name: Zip
-        run: Compress-Archive -Path dist\CertTool -DestinationPath CertTool.zip
+      - name: Check build output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist_onefile/CertTool.exe)) { throw "single-file exe missing" }
+          if (-not (Test-Path dist_folder/CertTool/CertTool.exe)) { throw "folder exe missing" }
+          Get-Item dist_onefile/CertTool.exe | Format-List Name, Length
+
+      - name: Zip folder build
+        run: Compress-Archive -Path dist_folder\CertTool -DestinationPath CertTool_folder.zip
+
+      # GitHub always delivers artifacts as a zip; inside this one is just CertTool.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CertTool_exe
+          path: dist_onefile/CertTool.exe
 
       - uses: actions/upload-artifact@v4
         with:
-          name: CertTool
-          path: CertTool.zip
+          name: CertTool_folder
+          path: CertTool_folder.zip
